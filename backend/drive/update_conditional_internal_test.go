@@ -101,3 +101,49 @@ func TestUpdateIfUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestTrashIfUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		parents              []string
+		status               int
+		reply                string
+		wantTrash, wantError bool
+	}{
+		{name: "accepted", status: 200, reply: `{"id":"file","labels":{"trashed":true}}`, wantTrash: true},
+		{name: "concurrent change", status: 412},
+		{name: "wrong id", status: 200, reply: `{"id":"new","labels":{"trashed":true}}`, wantError: true},
+		{name: "unconfirmed", status: 200, reply: `{"id":"file"}`, wantError: true},
+		{name: "multiple parents", parents: []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := &Fs{pacer: fs.NewPacer(ctx, pacer.NewGoogleDrive())}
+			var calls []string
+			f.client = &http.Client{Transport: conditionalTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls = append(calls, req.Method+" "+req.URL.Path)
+				code, body := 200, `{"version":"7","etag":"\"snapshot\""}`
+				assert.Equal(t, "file/key", req.Header.Get("X-Goog-Drive-Resource-Keys"))
+				if req.Method == "POST" {
+					assert.Equal(t, `"snapshot"`, req.Header.Get("If-Match"))
+					code, body = tc.status, tc.reply
+				}
+				return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+			key := "key"
+			o := &Object{baseObject: baseObject{fs: f, id: "file", resourceKey: &key, parents: tc.parents}, md5sum: "old", version: 7}
+			trashed, err := o.TrashIfUnchanged(ctx, o.Revision()-1)
+			require.NoError(t, err)
+			require.False(t, trashed)
+			require.Empty(t, calls)
+			trashed, err = o.TrashIfUnchanged(ctx, o.Revision())
+			assert.Equal(t, tc.wantTrash, trashed)
+			assert.Equal(t, tc.wantError, err != nil)
+			if tc.parents == nil {
+				assert.Equal(t, []string{"GET /drive/v2/files/file", "POST /drive/v2/files/file/trash"}, calls)
+			} else {
+				assert.Empty(t, calls)
+			}
+		})
+	}
+}

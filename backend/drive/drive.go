@@ -4538,18 +4538,16 @@ func (o *baseObject) update(ctx context.Context, updateInfo *drive.File, uploadM
 	return o.fs.Upload(ctx, in, size, uploadMimeType, o.id, o.remote, updateInfo)
 }
 
-// UpdateIfUnchanged replaces regular file contents and modification time in a
-// single conditional upload. A false result with nil error means the snapshot
-// was stale or cannot be verified. An error may follow a committed upload.
-func (o *Object) UpdateIfUnchanged(ctx context.Context, in io.Reader, src fs.ObjectInfo) (bool, error) {
+// conditionalSnapshot binds the v2 validator to the v3 revision Finder observed.
+func (o *Object) conditionalSnapshot(ctx context.Context) (*drive_v2.Service, string, error) {
 	if o.version <= 0 || o.md5sum == "" || isShortcutID(o.id) || o.fs.conditionalHeaderOverride {
-		return false, nil
+		return nil, "", nil
 	}
 	// v3 supplies the monotonic version but omits the HTTP entity tag. Bind
 	// the v2 validator to the version originally observed by the caller.
 	svc, err := drive_v2.NewService(ctx, option.WithHTTPClient(rest.ClientWithNoRedirects(o.fs.client)))
 	if err != nil {
-		return false, err
+		return nil, "", err
 	}
 	get := svc.Files.Get(o.id).SupportsAllDrives(true).Fields("etag,version").Context(ctx)
 	o.addResourceKey(get.Header())
@@ -4559,11 +4557,56 @@ func (o *Object) UpdateIfUnchanged(ctx context.Context, in io.Reader, src fs.Obj
 		return o.fs.shouldRetry(ctx, err)
 	})
 	if err != nil {
+		return nil, "", err
+	}
+	if before.Version != o.version || len(before.Etag) < 3 || before.Etag[0] != '"' || before.Etag[len(before.Etag)-1] != '"' ||
+		strings.ContainsAny(before.Etag[1:len(before.Etag)-1], "\"\r\n") {
+		return nil, "", nil
+	}
+	return svc, before.Etag, nil
+}
+
+// Revision returns the Drive revision included in the observed metadata.
+func (o *Object) Revision() int64 { return o.version }
+
+// TrashIfUnchanged moves one regular file to Trash only at the observed revision.
+// A false result with nil error means the precondition could not be established.
+func (o *Object) TrashIfUnchanged(ctx context.Context, expectedVersion int64) (bool, error) {
+	if expectedVersion != o.version || len(o.parents) > 1 {
+		return false, nil
+	}
+	svc, tag, err := o.conditionalSnapshot(ctx)
+	if err != nil || tag == "" {
 		return false, err
 	}
-	if before.Version != o.version || len(before.Etag) < 2 || before.Etag[0] != '"' || before.Etag[len(before.Etag)-1] != '"' ||
-		strings.ContainsAny(before.Etag[1:len(before.Etag)-1], "\"\r\n") {
+	call := svc.Files.Trash(o.id).SupportsAllDrives(true).Fields("id,labels/trashed").Context(ctx)
+	o.addResourceKey(call.Header())
+	call.Header().Set("If-Match", tag)
+	var after *drive_v2.File
+	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
+		after, err = call.Do()
+		return false, err
+	})
+	var apiError *googleapi.Error
+	if errors.As(err, &apiError) && apiError.Code == http.StatusPreconditionFailed {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if after.Id != o.id || after.Labels == nil || !after.Labels.Trashed {
+		return false, errors.New("Drive did not confirm moving the file to trash")
+	}
+	return true, nil
+}
+
+// UpdateIfUnchanged replaces regular file contents and modification time in a
+// single conditional upload. A false result with nil error means the snapshot
+// was stale or cannot be verified. An error may follow a committed upload.
+func (o *Object) UpdateIfUnchanged(ctx context.Context, in io.Reader, src fs.ObjectInfo) (bool, error) {
+	svc, tag, err := o.conditionalSnapshot(ctx)
+	if err != nil || tag == "" {
+		return false, err
 	}
 	update := &drive_v2.File{ModifiedDate: src.ModTime(ctx).Format(timeFormatOut)}
 	// Keep the precondition and all bytes in one request. A resumable session
@@ -4574,7 +4617,7 @@ func (o *Object) UpdateIfUnchanged(ctx context.Context, in io.Reader, src fs.Obj
 		Fields("id,version,modifiedDate,fileSize,quotaBytesUsed,md5Checksum,sha1Checksum,sha256Checksum,sharedWithMeDate").
 		Context(ctx)
 	o.addResourceKey(call.Header())
-	call.Header().Set("If-Match", before.Etag)
+	call.Header().Set("If-Match", tag)
 	var after *drive_v2.File
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
 		after, err = call.Do()
