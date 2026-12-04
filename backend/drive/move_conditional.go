@@ -15,7 +15,7 @@ import (
 // accepted, including when a subsequent listing discovers a competing file.
 func (o *Object) MoveIfUnchanged(ctx context.Context, remote, parentID string, revision int64) (int64, error) {
 	if o.version != revision || revision <= 0 || o.id == "" || len(o.parents) != 1 || o.parents[0] == "" ||
-		o.fs.opt.TrashedOnly || parentID == "" || isShortcutID(parentID) {
+		o.fs.opt.TrashedOnly || isShortcutID(parentID) {
 		return 0, errors.New("Drive move requires a known file revision and parent")
 	}
 	if !fs.ValidPath(remote) || remote == "." || strings.ContainsRune(remote, 0) {
@@ -25,7 +25,15 @@ func (o *Object) MoveIfUnchanged(ctx context.Context, remote, parentID string, r
 	if err != nil {
 		return 0, err
 	}
-	if parent != parentID {
+	// Finder represents the configured drive root with a synthetic identifier.
+	// Resolve it inside this filesystem without accepting an unbound subfolder.
+	if parentID == "" && !strings.Contains(remote, "/") {
+		parentID, err = o.fs.dirCache.RootID(ctx, false)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if parent != parentID || parent == "" || isShortcutID(parent) {
 		return 0, errors.New("Drive move destination parent changed")
 	}
 	dir, _ := path.Split(remote)

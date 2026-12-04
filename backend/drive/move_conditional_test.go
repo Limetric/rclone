@@ -18,7 +18,7 @@ import (
 )
 
 func TestMoveIfUnchanged(t *testing.T) {
-	for _, scenario := range []string{"success", "case-only rename", "source changed", "name occupied", "racing name", "changed parent"} {
+	for _, scenario := range []string{"success", "root destination", "case-only rename", "source changed", "name occupied", "racing name", "changed parent"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			patches := 0
@@ -64,7 +64,7 @@ func TestMoveIfUnchanged(t *testing.T) {
 			svc, err := driveapi.NewService(ctx, option.WithHTTPClient(client))
 			require.NoError(t, err)
 			f := &Fs{dirResourceKeys: new(sync.Map), client: client, svc: svc, pacer: rfs.NewPacer(ctx, pacer.NewGoogleDrive()), rootFolderID: "root"}
-			f.dirCache = dircache.New("", "root", f)
+			f.dirCache = dircache.New("", "to", f)
 			require.NoError(t, f.dirCache.FindRoot(ctx, false))
 			f.dirCache.Put("dest", "to")
 			o := &Object{baseObject: baseObject{fs: f, remote: "source/old", id: "id", parents: []string{"from"}}, version: 7, md5sum: "abc"}
@@ -76,16 +76,20 @@ func TestMoveIfUnchanged(t *testing.T) {
 			if scenario == "changed parent" {
 				parent = "other"
 			}
-			got, err := o.MoveIfUnchanged(ctx, "dest/new", parent, 7)
+			target := "dest/new"
+			if scenario == "root destination" {
+				target, parent = "new", ""
+			}
+			got, err := o.MoveIfUnchanged(ctx, target, parent, 7)
 			switch scenario {
-			case "success", "case-only rename":
+			case "success", "root destination", "case-only rename":
 				require.NoError(t, err)
 			case "racing name", "name occupied":
 				require.ErrorIs(t, err, fs.ErrExist)
 			default:
 				require.Error(t, err)
 			}
-			if scenario == "success" || scenario == "case-only rename" || scenario == "racing name" {
+			if scenario == "success" || scenario == "root destination" || scenario == "case-only rename" || scenario == "racing name" {
 				require.Equal(t, 1, patches)
 				require.EqualValues(t, 8, got)
 			} else {
