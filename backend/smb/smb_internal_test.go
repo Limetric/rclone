@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudsoda/go-smb2"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
@@ -274,4 +275,14 @@ func TestMoveIfObserved(t *testing.T) {
 	require.Equal(t, id, movedID)
 	put(src, "replacement")
 	require.ErrorIs(t, f.MoveIfObserved(ctx, src, dir+"/unoccupied", id, rev), ErrMoveSourceChanged)
+}
+
+func TestMoveIdentityIgnoresSynthesizedCreationTime(t *testing.T) {
+	st := &smb2.FileStat{FileId: 7, CreationTime: time.Unix(1, 0), ChangeTime: time.Unix(3, 0)}
+	id, revision := moveObservation("share", st)
+	st.CreationTime = time.Unix(2, 0)
+	after, version := moveObservation("share", st)
+	require.NotEmpty(t, id)
+	require.Equal(t, id, after)
+	require.Equal(t, revision, version)
 }

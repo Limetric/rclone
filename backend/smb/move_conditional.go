@@ -15,8 +15,8 @@ import (
 var ErrMoveSourceChanged = errors.New("SMB move source changed")
 
 // MoveObservation identifies a listed regular file on its share and the change
-// time that Finder observed. Some servers omit the reference number or creation
-// time. Their entries cannot support a guarded move.
+// time that Finder observed. Samba can synthesize creation time from the file's
+// other timestamps, so even a read can change it without replacing the file.
 func (o *Object) MoveObservation() (string, int64) {
 	st, _ := o.statResult.(*smb2.FileStat)
 	share, _ := o.split()
@@ -25,14 +25,14 @@ func (o *Object) MoveObservation() (string, int64) {
 
 func moveObservation(share string, st *smb2.FileStat) (string, int64) {
 	if st == nil || !st.Mode().IsRegular() ||
-		st.FileId == 0 || st.CreationTime.Unix() <= 0 || st.ChangeTime.Unix() <= 0 {
+		st.FileId == 0 || st.ChangeTime.Unix() <= 0 {
 		return "", 0
 	}
 	revision := st.ChangeTime.UnixNano()
 	if revision <= 0 {
 		return "", 0
 	}
-	return fmt.Sprintf("%s:%x:%d.%09d", strings.ToLower(share), st.FileId, st.CreationTime.Unix(), st.CreationTime.Nanosecond()), revision
+	return fmt.Sprintf("%s:%x", strings.ToLower(share), st.FileId), revision
 }
 
 // NewObservedObject returns the same stat fields as a directory listing, including
