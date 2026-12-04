@@ -40,3 +40,66 @@ func TestCheckRestoreDestinationRejectsOccupiedName(t *testing.T) {
 	_, err = f.CheckRestoreDestination(ctx, "report.txt", "original", 7)
 	require.ErrorIs(t, err, fs.ErrExist)
 }
+
+func TestRestoreReconcilesConcurrentNameCollision(t *testing.T) {
+	for _, scenario := range []string{"restored", "racing name", "racing edit"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			trashed, revision := true, 7
+			var trashCalls int
+			client := &http.Client{Transport: conditionalTestTransport(func(req *http.Request) (*http.Response, error) {
+				code, body := 200, ""
+				switch req.Method + " " + req.URL.Path {
+				case "GET /drive/v3/files/original":
+					body = `{"id":"original","name":"report","version":"7","trashed":true,"explicitlyTrashed":true,"parents":["parent"],"md5Checksum":"abc","mimeType":"text/plain"}`
+				case "GET /drive/v3/files":
+					switch {
+					case trashed:
+						body = `{"files":[]}`
+					case scenario == "restored":
+						body = `{"files":[{"id":"original","name":"report","version":"8","parents":["parent"],"md5Checksum":"abc","mimeType":"text/plain"}]}`
+					default:
+						body = `{"files":[{"id":"competitor","name":"Report","parents":["parent"],"md5Checksum":"abc","mimeType":"text/plain"}]}`
+						if scenario == "racing edit" {
+							revision = 9
+						}
+					}
+				case "GET /drive/v2/files/original":
+					body = fmt.Sprintf(`{"version":"%d","etag":"\"v%d\""}`, revision, revision)
+				case "POST /drive/v2/files/original/untrash":
+					require.Equal(t, `"v7"`, req.Header.Get("If-Match"))
+					trashed, revision = false, 8
+					body = `{"id":"original","version":"8","labels":{"trashed":false}}`
+				case "POST /drive/v2/files/original/trash":
+					require.Equal(t, `"v8"`, req.Header.Get("If-Match"))
+					trashCalls++
+					trashed = true
+					body = `{"id":"original","version":"9","labels":{"trashed":true}}`
+				default:
+					return nil, fmt.Errorf("unexpected %s %s", req.Method, req.URL.Path)
+				}
+				return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+			svc, err := driveapi.NewService(ctx, option.WithHTTPClient(client))
+			require.NoError(t, err)
+			f := &Fs{dirResourceKeys: new(sync.Map), client: client, svc: svc, pacer: rfs.NewPacer(ctx, pacer.NewGoogleDrive()), rootFolderID: "parent"}
+			f.dirCache = dircache.New("", "parent", f)
+			got, err := f.RestoreIfUnchanged(ctx, "report", "original", 7)
+			require.EqualValues(t, 8, got)
+			switch scenario {
+			case "restored":
+				require.NoError(t, err)
+				require.False(t, trashed)
+			case "racing name":
+				require.ErrorIs(t, err, fs.ErrExist)
+				require.True(t, trashed)
+				require.Equal(t, 1, trashCalls)
+			case "racing edit":
+				require.Error(t, err)
+				require.NotErrorIs(t, err, fs.ErrExist)
+				require.False(t, trashed)
+				require.Zero(t, trashCalls)
+			}
+		})
+	}
+}

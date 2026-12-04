@@ -14,7 +14,7 @@ import (
 // contents of its original parent. Drive itself allows duplicate names.
 func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, revision int64) (*Object, error) {
 	if id == "" || isShortcutID(id) || remote == "" || path.Clean(remote) != remote || strings.HasPrefix(remote, "/") ||
-		remote == ".." || strings.HasPrefix(remote, "../") || revision <= 0 || f.opt.TrashedOnly {
+		remote == "." || strings.ContainsRune(remote, 0) || remote == ".." || strings.HasPrefix(remote, "../") || revision <= 0 || f.opt.TrashedOnly {
 		return nil, errors.New("invalid Drive restore destination")
 	}
 	dir, leaf := path.Split(remote)
@@ -32,14 +32,7 @@ func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, rev
 		f.opt.Enc.ToStandardName(info.Name) != leaf {
 		return nil, errors.New("trashed Drive file changed since it was observed")
 	}
-	err = f.ListP(ctx, dir, func(entries rfs.DirEntries) error {
-		for _, entry := range entries {
-			if strings.ToUpper(path.Base(entry.Remote())) == strings.ToUpper(leaf) {
-				return fs.ErrExist
-			}
-		}
-		return nil
-	})
+	_, err = f.checkRestoreName(ctx, dir, leaf, "", 0)
 	if err != nil {
 		return nil, err
 	}
@@ -48,4 +41,78 @@ func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, rev
 		return nil, err
 	}
 	return object.(*Object), nil
+}
+
+// checkRestoreName returns true if the confirmed restore revision was visible.
+func (f *Fs) checkRestoreName(ctx context.Context, dir, leaf, restoredID string, revision int64) (bool, error) {
+	found := false
+	key := strings.ToUpper(leaf)
+	err := f.ListP(ctx, dir, func(entries rfs.DirEntries) error {
+		for _, entry := range entries {
+			if strings.ToUpper(path.Base(entry.Remote())) != key {
+				continue
+			}
+			if file, ok := entry.(*Object); ok && file.ID() == restoredID {
+				found = file.Revision() == revision
+				continue
+			}
+			return fs.ErrExist
+		}
+		return nil
+	})
+	return found, err
+}
+
+// RestoreIfUnchanged returns the revision created by the untrash request, even
+// if verification subsequently fails. It identifies the revision this request
+// restored when the caller records the outcome for recovery.
+func (f *Fs) RestoreIfUnchanged(ctx context.Context, remote, id string, revision int64) (int64, error) {
+	o, err := f.CheckRestoreDestination(ctx, remote, id, revision)
+	if err != nil {
+		return 0, err
+	}
+	svc, tag, err := o.conditionalSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if tag == "" {
+		return 0, errors.New("trashed Drive file revision could not be verified")
+	}
+	call := svc.Files.Untrash(id).SupportsAllDrives(true).Fields("id,version,labels/trashed").Context(ctx)
+	o.addResourceKey(call.Header())
+	call.Header().Set("If-Match", tag)
+	after, err := call.Do()
+	if err != nil {
+		return 0, err
+	}
+	if after.Id != id || after.Version <= revision || after.Labels == nil || after.Labels.Trashed {
+		return 0, errors.New("Drive did not confirm the restored file revision")
+	}
+	return after.Version, o.confirmRestore(ctx, after.Version)
+}
+
+func (o *Object) confirmRestore(ctx context.Context, revision int64) error {
+	dir, leaf := path.Split(o.remote)
+	found, err := o.fs.checkRestoreName(ctx, strings.TrimSuffix(dir, "/"), leaf, o.id, revision)
+	if errors.Is(err, fs.ErrExist) {
+		// Drive does not enforce name uniqueness. Roll back only the version
+		// returned by Untrash, leaving concurrent edits to either file intact.
+		restored := *o
+		restored.version = revision
+		reverted, undoErr := restored.TrashIfUnchanged(ctx, revision)
+		if undoErr != nil {
+			return undoErr
+		}
+		if !reverted {
+			return errors.New("restored Drive file changed before collision recovery")
+		}
+		return fs.ErrExist
+	}
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("restored Drive revision is missing from its original parent")
+	}
+	return nil
 }
