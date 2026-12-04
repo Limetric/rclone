@@ -399,6 +399,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 // MoveNoReplace publishes src only if the destination does not exist. The
 // server enforces this when renaming, so a competing file or directory survives.
 func (f *Fs) MoveNoReplace(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	if src.Fs() != f {
+		return nil, fs.ErrorCantMove
+	}
 	return f.move(ctx, src, remote, false)
 }
 
