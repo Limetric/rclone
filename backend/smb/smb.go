@@ -392,7 +392,17 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 // Will only be called if src.Fs().Name() == f.Name()
 //
 // If it isn't possible then return fs.ErrorCantMove
-func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (_ fs.Object, err error) {
+func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	return f.move(ctx, src, remote, true)
+}
+
+// MoveNoReplace publishes src only if the destination does not exist. The
+// server enforces this when renaming, so a competing file or directory survives.
+func (f *Fs) MoveNoReplace(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	return f.move(ctx, src, remote, false)
+}
+
+func (f *Fs) move(ctx context.Context, src fs.Object, remote string, replace bool) (_ fs.Object, err error) {
 	dstShare, dstPath := f.split(remote)
 	srcObj, ok := src.(*Object)
 	if !ok {
@@ -414,8 +424,15 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (_ fs.Objec
 	if err != nil {
 		return nil, err
 	}
-	err = cn.smbShare.Rename(f.toSambaPath(srcPath), f.toSambaPath(dstPath))
+	rename := cn.smbShare.Rename
+	if !replace {
+		rename = cn.smbShare.RenameNoReplace
+	}
+	err = rename(f.toSambaPath(srcPath), f.toSambaPath(dstPath))
 	f.putConnection(&cn, err)
+	if !replace && errors.Is(err, os.ErrExist) {
+		return nil, fs.ErrorDirExists
+	}
 	if err != nil {
 		return nil, translateError(err, false)
 	}

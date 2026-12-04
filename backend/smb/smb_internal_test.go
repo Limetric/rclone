@@ -55,12 +55,8 @@ func TestDialClosesConnectionOnSetupError(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
-// TestUploadConnectionReuse checks an upload leaves only one connection in the
-// pool, ie the connection it used is available again for the SetModTime which
-// follows it rather than a second one being dialled.
-//
-// This needs a real SMB server so it is skipped if one isn't configured.
-func TestUploadConnectionReuse(t *testing.T) {
+func testSMBRemote(t *testing.T) *Fs {
+	t.Helper()
 	ctx := context.Background()
 	fstest.Initialise()
 	remoteName := *fstest.RemoteName
@@ -77,8 +73,18 @@ func TestUploadConnectionReuse(t *testing.T) {
 		t.Skipf("skipping as %q is not an SMB remote", remoteName)
 	}
 
-	defer func() { require.NoError(t, f.Shutdown(ctx)) }()
+	t.Cleanup(func() { require.NoError(t, f.Shutdown(ctx)) })
+	return f
+}
 
+// TestUploadConnectionReuse checks an upload leaves only one connection in the
+// pool, ie the connection it used is available again for the SetModTime which
+// follows it rather than a second one being dialled.
+//
+// This needs a real SMB server so it is skipped if one isn't configured.
+func TestUploadConnectionReuse(t *testing.T) {
+	ctx := context.Background()
+	f := testSMBRemote(t)
 	// Empty the pool so the connections counted below are only the upload's
 	require.NoError(t, f.drainPool(ctx))
 
@@ -93,6 +99,43 @@ func TestUploadConnectionReuse(t *testing.T) {
 	pooled := len(f.pool)
 	f.poolMu.Unlock()
 	assert.Equal(t, 1, pooled, "upload should leave exactly one connection in the pool")
+}
+
+func TestMoveNoReplace(t *testing.T) {
+	ctx := context.Background()
+	f := testSMBRemote(t)
+	base := fmt.Sprintf("rclone-test-no-replace-%d", time.Now().UnixNano())
+	stage, dst := base+"-staged", base+"-final"
+	put := func(name, contents string) fs.Object {
+		src := object.NewStaticObjectInfo(name, time.Now(), int64(len(contents)), true, nil, nil)
+		o, err := f.Put(ctx, strings.NewReader(contents), src)
+		require.NoError(t, err)
+		return o
+	}
+	read := func(obj fs.Object) string {
+		r, err := obj.Open(ctx)
+		require.NoError(t, err)
+		data, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		return string(data)
+	}
+	staged := put(stage, "staged contents")
+	t.Cleanup(func() { _ = staged.Remove(ctx) })
+	competitor := put(dst, "competitor")
+	t.Cleanup(func() { _ = competitor.Remove(ctx) })
+	_, err := f.MoveNoReplace(ctx, staged, dst)
+	require.ErrorIs(t, err, fs.ErrorDirExists)
+	require.Equal(t, "competitor", read(competitor))
+	require.NoError(t, competitor.Remove(ctx))
+	require.NoError(t, f.Mkdir(ctx, dst))
+	t.Cleanup(func() { _ = f.Rmdir(ctx, dst) })
+	_, err = f.MoveNoReplace(ctx, staged, dst)
+	require.ErrorIs(t, err, fs.ErrorDirExists)
+	require.NoError(t, f.Rmdir(ctx, dst))
+	moved, err := f.MoveNoReplace(ctx, staged, dst)
+	require.NoError(t, err)
+	require.Equal(t, "staged contents", read(moved))
 }
 
 // TestOptionsWorkstationConfig verifies the workstation config key is backwards compatible

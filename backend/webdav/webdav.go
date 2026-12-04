@@ -243,7 +243,8 @@ type Fs struct {
 	canRecalcHash      bool          // set if the server can recalculate checksums with PATCH (nextcloud)
 	authSingleflight   *singleflight.Group
 	// redirect policy which keeps opt.Headers on the configured host
-	checkRedirect func(req *http.Request, via []*http.Request) error
+	checkRedirect     func(req *http.Request, via []*http.Request) error
+	unsafeMoveHeaders bool // configured headers can override a conditional MOVE
 }
 
 // Object describes a webdav object
@@ -541,6 +542,19 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		pacer:            fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(opt.PacerMinSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
 		precision:        fs.ModTimeNotSupported,
 		authSingleflight: new(singleflight.Group),
+	}
+
+	// --header is applied by the transport after the backend sets its headers.
+	// WebDAV also accepts noncanonical, repeated header names in its own options.
+	for _, h := range fs.GetConfig(ctx).Headers {
+		if reservedMoveHeader(h.Key) {
+			f.unsafeMoveHeaders = true
+		}
+	}
+	for i := 0; i < len(opt.Headers); i += 2 {
+		if reservedMoveHeader(opt.Headers[i]) {
+			f.unsafeMoveHeaders = true
+		}
 	}
 
 	var client *http.Client
@@ -1234,13 +1248,16 @@ func (f *Fs) Precision() time.Duration {
 // Will only be called if src.Fs().Name() == f.Name()
 //
 // If it isn't possible then return fs.ErrorCantCopy/fs.ErrorCantMove
-func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, method string) (fs.Object, error) {
+func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, method string, noReplace bool) (fs.Object, error) {
 	srcObj, ok := src.(*Object)
 	if !ok {
 		fs.Debugf(src, "Can't copy - not same remote type")
 		if method == "COPY" {
 			return nil, fs.ErrorCantCopy
 		}
+		return nil, fs.ErrorCantMove
+	}
+	if noReplace && (srcObj.fs != f || f.unsafeMoveHeaders) {
 		return nil, fs.ErrorCantMove
 	}
 	srcFs := srcObj.fs
@@ -1267,10 +1284,29 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 		opts.ExtraHeaders["X-OC-Mtime"] = fmt.Sprintf("%d", src.ModTime(ctx).Unix())
 	}
 	// Direct the MOVE/COPY to the source server
-	err = srcFs.pacer.Call(func() (bool, error) {
-		resp, err = srcFs.srv.Call(ctx, &opts)
-		return srcFs.shouldRetry(ctx, resp, err)
-	})
+	if noReplace {
+		opts.ExtraHeaders["Overwrite"] = "F"
+		opts.NoRedirect = true
+		// Once the request has reached the server, a lost reply can't tell us
+		// whether the move committed. Leave reconciliation to the caller.
+		err = srcFs.pacer.CallNoRetry(func() (bool, error) {
+			resp, err = srcFs.srv.Call(ctx, &opts)
+			return false, err
+		})
+		if resp != nil && resp.StatusCode == http.StatusPreconditionFailed {
+			return nil, fs.ErrorDirExists
+		}
+		// 201 confirms a newly created destination. A multistatus or a
+		// response indicating replacement doesn't establish a successful create.
+		if err == nil && resp.StatusCode != http.StatusCreated {
+			return nil, fmt.Errorf("unexpected status for no-replace MOVE: %s", resp.Status)
+		}
+	} else {
+		err = srcFs.pacer.Call(func() (bool, error) {
+			resp, err = srcFs.srv.Call(ctx, &opts)
+			return srcFs.shouldRetry(ctx, resp, err)
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("copy call failed: %w", err)
 	}
@@ -1278,7 +1314,7 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 	if err != nil {
 		return nil, fmt.Errorf("copy NewObject failed: %w", err)
 	}
-	if f.useOCMtime && resp.Header.Get("X-OC-Mtime") != "accepted" && f.propsetMtime && !dstObj.ModTime(ctx).Equal(src.ModTime(ctx)) {
+	if !noReplace && f.useOCMtime && resp.Header.Get("X-OC-Mtime") != "accepted" && f.propsetMtime && !dstObj.ModTime(ctx).Equal(src.ModTime(ctx)) {
 		fs.Debugf(dstObj, "Setting modtime after copy to %v", src.ModTime(ctx))
 		err = dstObj.SetModTime(ctx, src.ModTime(ctx))
 		if err != nil {
@@ -1298,7 +1334,7 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 //
 // If it isn't possible then return fs.ErrorCantCopy
 func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
-	return f.copyOrMove(ctx, src, remote, "COPY")
+	return f.copyOrMove(ctx, src, remote, "COPY", false)
 }
 
 // Purge deletes all the files in the directory
@@ -1320,7 +1356,21 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 //
 // If it isn't possible then return fs.ErrorCantMove
 func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
-	return f.copyOrMove(ctx, src, remote, "MOVE")
+	return f.copyOrMove(ctx, src, remote, "MOVE", false)
+}
+
+// MoveNoReplace moves a file within this Fs only if the destination does not
+// exist. A server-side name collision returns fs.ErrorDirExists.
+func (f *Fs) MoveNoReplace(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	return f.copyOrMove(ctx, src, remote, "MOVE", true)
+}
+
+func reservedMoveHeader(name string) bool {
+	switch http.CanonicalHeaderKey(strings.TrimPrefix(name, "*")) {
+	case "Overwrite", "Destination", "Idempotency-Key", "X-Idempotency-Key":
+		return true
+	}
+	return false
 }
 
 // DirMove moves src, srcRemote to this remote at dstRemote

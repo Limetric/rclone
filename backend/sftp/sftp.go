@@ -1995,6 +1995,56 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	return dstObj, nil
 }
 
+// MoveNoReplace publishes a staged file without replacing an existing entry.
+// SFTP v3 rename is not reliably exclusive across servers. OpenSSH's hardlink
+// extension creates the destination atomically and leaves both names intact on failure.
+func (f *Fs) MoveNoReplace(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	srcObj, ok := src.(*Object)
+	if !ok || srcObj.fs != f {
+		return nil, fs.ErrorCantMove
+	}
+	c, err := f.getSftpConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { f.putSftpConnection(&c, err) }()
+	if version, ok := c.sftpClient.HasExtension("hardlink@openssh.com"); !ok || version != "1" {
+		return nil, fs.ErrorNotImplemented
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	srcPath, dstPath := srcObj.path(), f.remotePath(remote)
+	err = c.sftpClient.Link(srcPath, dstPath)
+	if err != nil {
+		var status *sftp.StatusError
+		if errors.As(err, &status) {
+			switch status.FxCode() {
+			case 11: // SSH_FX_FILE_ALREADY_EXISTS from servers returning the v4 status
+				return nil, fs.ErrorDirExists
+			case sftp.ErrSSHFxOpUnsupported:
+				return nil, fs.ErrorNotImplemented
+			case sftp.ErrSSHFxFailure:
+				// v3 servers commonly return generic failure for EEXIST. Lstat
+				// also detects an occupied name that is a dangling symlink.
+				if _, statErr := c.sftpClient.Lstat(dstPath); statErr == nil {
+					return nil, fs.ErrorDirExists
+				}
+			}
+		}
+		return nil, err
+	}
+
+	// Both names address the same inode. A cleanup error cannot undo a
+	// successful publication, and removing the destination would lose data.
+	if err = c.sftpClient.Remove(srcPath); err != nil {
+		fs.Errorf(src, "MoveNoReplace: could not remove staged hard link: %v", err)
+	}
+	dst := *srcObj
+	dst.remote = remote
+	return &dst, nil
+}
+
 // Copy server side copies a remote sftp file object using hardlinks
 func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
 	if !f.opt.CopyIsHardlink {

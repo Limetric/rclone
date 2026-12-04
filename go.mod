@@ -284,3 +284,5 @@ require (
 	golang.org/x/mobile v0.0.0-20261011034528-197770444867
 	golang.org/x/term v0.47.0
 )
+
+replace github.com/cloudsoda/go-smb2 => github.com/Limetric/go-smb2 v0.0.0-20261204082346-266c989951c5
