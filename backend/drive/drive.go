@@ -46,6 +46,7 @@ import (
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
+	"github.com/rclone/rclone/lib/rest"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	drive_v2 "google.golang.org/api/drive/v2"
@@ -72,7 +73,7 @@ const (
 	// 1<<18 is the minimum size supported by the Google uploader, and there is no maximum.
 	minChunkSize     = fs.SizeSuffix(googleapi.MinUploadChunkSize)
 	defaultChunkSize = 8 * fs.Mebi
-	partialFields    = "id,name,size,md5Checksum,sha1Checksum,sha256Checksum,trashed,explicitlyTrashed,modifiedTime,createdTime,mimeType,parents,webViewLink,shortcutDetails,exportLinks,resourceKey"
+	partialFields    = "id,version,name,size,md5Checksum,sha1Checksum,sha256Checksum,trashed,explicitlyTrashed,modifiedTime,createdTime,mimeType,parents,webViewLink,shortcutDetails,exportLinks,resourceKey"
 	listRGrouping    = 50   // number of IDs to search at once when using ListR
 	listRInputBuffer = 1000 // size of input buffer when using ListR
 	defaultXDGIcon   = "text-html"
@@ -853,28 +854,29 @@ type Options struct {
 
 // Fs represents a remote drive server
 type Fs struct {
-	name             string             // name of this remote
-	root             string             // the path we are working on
-	opt              Options            // parsed options
-	ci               *fs.ConfigInfo     // global config
-	features         *fs.Features       // optional features
-	svc              *drive.Service     // the connection to the drive server
-	v2Svc            *drive_v2.Service  // used to create download links for the v2 api
-	client           *http.Client       // authorized client
-	rootFolderID     string             // the id of the root folder
-	dirCache         *dircache.DirCache // Map of directory path to directory id
-	lastQuery        string             // Last query string to check in unit tests
-	pacer            *fs.Pacer          // To pace the API calls
-	exportExtensions []string           // preferred extensions to download docs
-	importMimeTypes  []string           // MIME types to convert to docs
-	isTeamDrive      bool               // true if this is a team drive
-	m                configmap.Mapper
-	grouping         int32                        // number of IDs to search at once in ListR - read with atomic
-	listRmu          *sync.Mutex                  // protects listRempties
-	listRempties     map[string]struct{}          // IDs of supposedly empty directories which triggered grouping disable
-	dirResourceKeys  *sync.Map                    // map directory ID to resource key
-	permissionsMu    *sync.Mutex                  // protect the below
-	permissions      map[string]*drive.Permission // map permission IDs to Permissions
+	conditionalHeaderOverride bool               // transport headers take precedence over If-Match
+	name                      string             // name of this remote
+	root                      string             // the path we are working on
+	opt                       Options            // parsed options
+	ci                        *fs.ConfigInfo     // global config
+	features                  *fs.Features       // optional features
+	svc                       *drive.Service     // the connection to the drive server
+	v2Svc                     *drive_v2.Service  // used to create download links for the v2 api
+	client                    *http.Client       // authorized client
+	rootFolderID              string             // the id of the root folder
+	dirCache                  *dircache.DirCache // Map of directory path to directory id
+	lastQuery                 string             // Last query string to check in unit tests
+	pacer                     *fs.Pacer          // To pace the API calls
+	exportExtensions          []string           // preferred extensions to download docs
+	importMimeTypes           []string           // MIME types to convert to docs
+	isTeamDrive               bool               // true if this is a team drive
+	m                         configmap.Mapper
+	grouping                  int32                        // number of IDs to search at once in ListR - read with atomic
+	listRmu                   *sync.Mutex                  // protects listRempties
+	listRempties              map[string]struct{}          // IDs of supposedly empty directories which triggered grouping disable
+	dirResourceKeys           *sync.Map                    // map directory ID to resource key
+	permissionsMu             *sync.Mutex                  // protect the below
+	permissions               map[string]*drive.Permission // map permission IDs to Permissions
 }
 
 type baseObject struct {
@@ -903,6 +905,7 @@ type linkObject struct {
 // Object describes a drive object
 type Object struct {
 	baseObject
+	version    int64  // monotonic revision of this exact metadata snapshot
 	url        string // Download URL of this object
 	md5sum     string // md5sum of the object
 	sha1sum    string // sha1sum of the object
@@ -1410,6 +1413,12 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
 		permissionsMu:   new(sync.Mutex),
 		permissions:     make(map[string]*drive.Permission),
 	}
+	for _, header := range ci.Headers {
+		switch http.CanonicalHeaderKey(header.Key) {
+		case "If-Match", "X-Http-Method-Override", "Idempotency-Key", "X-Idempotency-Key":
+			f.conditionalHeaderOverride = true
+		}
+	}
 	f.isTeamDrive = opt.TeamDriveID != ""
 	f.features = (&fs.Features{
 		DuplicateFiles:           true,
@@ -1589,6 +1598,7 @@ func (f *Fs) newRegularObject(ctx context.Context, remote string, info *drive.Fi
 		}
 	}
 	o := &Object{
+		version:    info.Version,
 		url:        fmt.Sprintf("%sfiles/%s?alt=media", f.svc.BasePath, actualID(info.Id)),
 		md5sum:     strings.ToLower(info.Md5Checksum),
 		sha1sum:    strings.ToLower(info.Sha1Checksum),
@@ -4526,6 +4536,77 @@ func (o *baseObject) update(ctx context.Context, updateInfo *drive.File, uploadM
 	}
 	// Upload the file in chunks
 	return o.fs.Upload(ctx, in, size, uploadMimeType, o.id, o.remote, updateInfo)
+}
+
+// UpdateIfUnchanged replaces regular file contents and modification time in a
+// single conditional upload. A false result with nil error means the snapshot
+// was stale or cannot be verified. An error may follow a committed upload.
+func (o *Object) UpdateIfUnchanged(ctx context.Context, in io.Reader, src fs.ObjectInfo) (bool, error) {
+	if o.version <= 0 || o.md5sum == "" || isShortcutID(o.id) || o.fs.conditionalHeaderOverride {
+		return false, nil
+	}
+	// v3 supplies the monotonic version but omits the HTTP entity tag. Bind
+	// the v2 validator to the version originally observed by the caller.
+	svc, err := drive_v2.NewService(ctx, option.WithHTTPClient(rest.ClientWithNoRedirects(o.fs.client)))
+	if err != nil {
+		return false, err
+	}
+	get := svc.Files.Get(o.id).SupportsAllDrives(true).Fields("etag,version").Context(ctx)
+	o.addResourceKey(get.Header())
+	var before *drive_v2.File
+	err = o.fs.pacer.Call(func() (bool, error) {
+		before, err = get.Do()
+		return o.fs.shouldRetry(ctx, err)
+	})
+	if err != nil {
+		return false, err
+	}
+	if before.Version != o.version || len(before.Etag) < 2 || before.Etag[0] != '"' || before.Etag[len(before.Etag)-1] != '"' ||
+		strings.ContainsAny(before.Etag[1:len(before.Etag)-1], "\"\r\n") {
+		return false, nil
+	}
+	update := &drive_v2.File{ModifiedDate: src.ModTime(ctx).Format(timeFormatOut)}
+	// Keep the precondition and all bytes in one request. A resumable session
+	// initialized with If-Match would not bind that header to its final chunk.
+	call := svc.Files.Update(o.id, update).SetModifiedDate(true).SupportsAllDrives(true).
+		Pinned(o.fs.opt.KeepRevisionForever).
+		Media(in, googleapi.ContentType(o.mimeType), googleapi.ChunkSize(0)).
+		Fields("id,version,modifiedDate,fileSize,quotaBytesUsed,md5Checksum,sha1Checksum,sha256Checksum,sharedWithMeDate").
+		Context(ctx)
+	o.addResourceKey(call.Header())
+	call.Header().Set("If-Match", before.Etag)
+	var after *drive_v2.File
+	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
+		after, err = call.Do()
+		return false, err
+	})
+	var apiError *googleapi.Error
+	if errors.As(err, &apiError) && apiError.Code == http.StatusPreconditionFailed {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if after.Id != o.id || after.Version <= o.version || after.Md5Checksum == "" {
+		return false, errors.New("Drive did not confirm the updated revision")
+	}
+	// Use the mutation response. Reading the object again could substitute a
+	// third party's subsequent revision for the one just written.
+	o.version = after.Version
+	o.bytes = after.FileSize
+	if o.fs.opt.SizeAsQuota {
+		o.bytes = after.QuotaBytesUsed
+	}
+	if !o.fs.opt.UseCreatedDate {
+		o.modifiedDate = after.ModifiedDate
+		if o.fs.opt.UseSharedDate && after.SharedWithMeDate != "" {
+			o.modifiedDate = after.SharedWithMeDate
+		}
+	}
+	o.md5sum = strings.ToLower(after.Md5Checksum)
+	o.sha1sum = strings.ToLower(after.Sha1Checksum)
+	o.sha256sum = strings.ToLower(after.Sha256Checksum)
+	return true, nil
 }
 
 // Update the already existing object
