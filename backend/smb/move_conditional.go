@@ -35,6 +35,36 @@ func moveObservation(share string, st *smb2.FileStat) (string, int64) {
 	return fmt.Sprintf("%s:%x:%d.%09d", strings.ToLower(share), st.FileId, st.CreationTime.Unix(), st.CreationTime.Nanosecond()), revision
 }
 
+// NewObservedObject returns the same stat fields as a directory listing, including
+// the server's file reference number. SMB's ordinary path stat omits that number.
+func (f *Fs) NewObservedObject(ctx context.Context, remote string) (_ fs.Object, err error) {
+	share, name := f.split(remote)
+	if share == "" || name == "" {
+		return nil, fs.ErrorIsDir
+	}
+	cn, err := f.getConnection(ctx, share)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { f.putConnection(&cn, err) }()
+	handle, err := cn.smbShare.WithContext(ctx).Open(f.toSambaPath(name))
+	if err != nil {
+		return nil, translateError(err, false)
+	}
+	info, err := handle.Stat()
+	closeErr := handle.Close()
+	if err != nil {
+		return nil, translateError(err, false)
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if info.IsDir() {
+		return nil, fs.ErrorIsDir
+	}
+	return f.makeEntry(share, name, info), nil
+}
+
 // MoveIfObserved moves within an existing share without creating parent folders.
 // SMB enforces destination exclusivity and keeps the checked handle open during
 // the rename. Metadata-only updates accepted by the server stay with that file.
