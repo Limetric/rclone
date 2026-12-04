@@ -35,7 +35,7 @@ func (f *Fs) ExplicitTrashState(ctx context.Context, id string) (trashed bool, r
 // CheckRestoreDestination validates a Finder Put Back receipt and the current
 // contents of its original parent. Drive itself allows duplicate names.
 func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, revision int64) (*Object, error) {
-	o, err := f.trashedObject(ctx, remote, id)
+	o, err := f.TrashedObject(ctx, remote, id)
 	if err != nil {
 		return nil, err
 	}
@@ -52,14 +52,15 @@ func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, rev
 // TrashedRevision reads the explicitly trashed original by ID, even when
 // another file now occupies its former name.
 func (f *Fs) TrashedRevision(ctx context.Context, remote, id string) (int64, error) {
-	o, err := f.trashedObject(ctx, remote, id)
+	o, err := f.TrashedObject(ctx, remote, id)
 	if err != nil {
 		return 0, err
 	}
 	return o.Revision(), nil
 }
 
-func (f *Fs) trashedObject(ctx context.Context, remote, id string) (*Object, error) {
+// TrashedObject verifies that the file is explicitly trashed at its original parent and name.
+func (f *Fs) TrashedObject(ctx context.Context, remote, id string) (*Object, error) {
 	if id == "" || isShortcutID(id) || remote == "" || path.Clean(remote) != remote || strings.HasPrefix(remote, "/") ||
 		remote == "." || strings.ContainsRune(remote, 0) || remote == ".." || strings.HasPrefix(remote, "../") || f.opt.TrashedOnly {
 		return nil, errors.New("invalid Drive restore destination")
@@ -175,7 +176,7 @@ func (o *Object) confirmRestore(ctx context.Context, revision int64) error {
 // DeleteTrashedIfUnchanged permanently removes only an explicitly trashed
 // regular file. The strong tag comes from the same revision Finder observed.
 func (f *Fs) DeleteTrashedIfUnchanged(ctx context.Context, remote, id string, revision int64) (bool, error) {
-	o, err := f.trashedObject(ctx, remote, id)
+	o, err := f.TrashedObject(ctx, remote, id)
 	if err != nil {
 		return false, err
 	}
