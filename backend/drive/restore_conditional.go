@@ -13,8 +13,33 @@ import (
 // CheckRestoreDestination validates a Finder Put Back receipt and the current
 // contents of its original parent. Drive itself allows duplicate names.
 func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, revision int64) (*Object, error) {
+	o, err := f.trashedObject(ctx, remote, id)
+	if err != nil {
+		return nil, err
+	}
+	if o.Revision() != revision {
+		return nil, errors.New("trashed Drive file revision changed")
+	}
+	dir, leaf := path.Split(remote)
+	if _, err := f.checkRestoreName(ctx, strings.TrimSuffix(dir, "/"), leaf, "", 0); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+// TrashedRevision reads the explicitly trashed original by ID, even when
+// another file now occupies its former name.
+func (f *Fs) TrashedRevision(ctx context.Context, remote, id string) (int64, error) {
+	o, err := f.trashedObject(ctx, remote, id)
+	if err != nil {
+		return 0, err
+	}
+	return o.Revision(), nil
+}
+
+func (f *Fs) trashedObject(ctx context.Context, remote, id string) (*Object, error) {
 	if id == "" || isShortcutID(id) || remote == "" || path.Clean(remote) != remote || strings.HasPrefix(remote, "/") ||
-		remote == "." || strings.ContainsRune(remote, 0) || remote == ".." || strings.HasPrefix(remote, "../") || revision <= 0 || f.opt.TrashedOnly {
+		remote == "." || strings.ContainsRune(remote, 0) || remote == ".." || strings.HasPrefix(remote, "../") || f.opt.TrashedOnly {
 		return nil, errors.New("invalid Drive restore destination")
 	}
 	dir, leaf := path.Split(remote)
@@ -27,14 +52,10 @@ func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, rev
 	if err != nil {
 		return nil, err
 	}
-	if info.Id != id || info.Version != revision || !info.Trashed || !info.ExplicitlyTrashed ||
+	if info.Id != id || info.Version <= 0 || !info.Trashed || !info.ExplicitlyTrashed ||
 		info.Md5Checksum == "" || len(info.Parents) != 1 || info.Parents[0] != parent ||
 		f.opt.Enc.ToStandardName(info.Name) != leaf {
 		return nil, errors.New("trashed Drive file changed since it was observed")
-	}
-	_, err = f.checkRestoreName(ctx, dir, leaf, "", 0)
-	if err != nil {
-		return nil, err
 	}
 	object, err := f.newRegularObject(ctx, remote, info)
 	if err != nil {

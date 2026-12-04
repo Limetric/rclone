@@ -37,6 +37,11 @@ func TestCheckRestoreDestinationRejectsOccupiedName(t *testing.T) {
 	require.NoError(t, err)
 	f := &Fs{dirResourceKeys: new(sync.Map), client: client, svc: svc, pacer: rfs.NewPacer(ctx, pacer.NewGoogleDrive()), rootFolderID: "parent"}
 	f.dirCache = dircache.New("", "parent", f)
+	revision, err := f.TrashedRevision(ctx, "report.txt", "original")
+	require.NoError(t, err)
+	require.EqualValues(t, 7, revision)
+	_, err = f.TrashedRevision(ctx, "other.txt", "original")
+	require.Error(t, err)
 	_, err = f.CheckRestoreDestination(ctx, "report.txt", "original", 7)
 	require.ErrorIs(t, err, fs.ErrExist)
 }
