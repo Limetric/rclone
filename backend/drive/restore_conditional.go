@@ -43,7 +43,7 @@ func (f *Fs) CheckRestoreDestination(ctx context.Context, remote, id string, rev
 		return nil, errors.New("trashed Drive file revision changed")
 	}
 	dir, leaf := path.Split(remote)
-	if _, err := f.checkRestoreName(ctx, strings.TrimSuffix(dir, "/"), leaf, "", 0); err != nil {
+	if _, err := f.checkDestinationName(ctx, strings.TrimSuffix(dir, "/"), leaf, "", 0); err != nil {
 		return nil, err
 	}
 	return o, nil
@@ -86,8 +86,8 @@ func (f *Fs) trashedObject(ctx context.Context, remote, id string) (*Object, err
 	return object.(*Object), nil
 }
 
-// checkRestoreName returns true if the confirmed restore revision was visible.
-func (f *Fs) checkRestoreName(ctx context.Context, dir, leaf, restoredID string, revision int64) (bool, error) {
+// checkDestinationName reports whether the expected revision is visible and rejects competing names.
+func (f *Fs) checkDestinationName(ctx context.Context, dir, leaf, expectedID string, revision int64) (bool, error) {
 	found := false
 	key := strings.ToUpper(leaf)
 	err := f.ListP(ctx, dir, func(entries rfs.DirEntries) error {
@@ -95,7 +95,7 @@ func (f *Fs) checkRestoreName(ctx context.Context, dir, leaf, restoredID string,
 			if strings.ToUpper(path.Base(entry.Remote())) != key {
 				continue
 			}
-			if file, ok := entry.(*Object); ok && file.ID() == restoredID {
+			if file, ok := entry.(*Object); ok && file.ID() == expectedID {
 				found = file.Revision() == revision
 				continue
 			}
@@ -148,7 +148,7 @@ func (e *RestoreCollision) Unwrap() error { return fs.ErrExist }
 
 func (o *Object) confirmRestore(ctx context.Context, revision int64) error {
 	dir, leaf := path.Split(o.remote)
-	found, err := o.fs.checkRestoreName(ctx, strings.TrimSuffix(dir, "/"), leaf, o.id, revision)
+	found, err := o.fs.checkDestinationName(ctx, strings.TrimSuffix(dir, "/"), leaf, o.id, revision)
 	if errors.Is(err, fs.ErrExist) {
 		// Drive does not enforce name uniqueness. Roll back only the version
 		// returned by Untrash, leaving concurrent edits to either file intact.
