@@ -134,6 +134,18 @@ func (f *Fs) RestoreIfUnchanged(ctx context.Context, remote, id string, revision
 	return after.Version, o.confirmRestore(ctx, after.Version)
 }
 
+// RestoreCollision describes a collision discovered after Drive accepted Put
+// Back. A zero TrashRevision means that the restored file changed before the
+// conditional rollback, leaving both files for the user to resolve in Drive.
+type RestoreCollision struct {
+	TrashRevision int64
+}
+
+func (e *RestoreCollision) Error() string {
+	return "Drive restore destination contains a competing file"
+}
+func (e *RestoreCollision) Unwrap() error { return fs.ErrExist }
+
 func (o *Object) confirmRestore(ctx context.Context, revision int64) error {
 	dir, leaf := path.Split(o.remote)
 	found, err := o.fs.checkRestoreName(ctx, strings.TrimSuffix(dir, "/"), leaf, o.id, revision)
@@ -147,9 +159,9 @@ func (o *Object) confirmRestore(ctx context.Context, revision int64) error {
 			return undoErr
 		}
 		if !reverted {
-			return errors.New("restored Drive file changed before collision recovery")
+			return &RestoreCollision{}
 		}
-		return fs.ErrExist
+		return &RestoreCollision{TrashRevision: restored.Revision()}
 	}
 	if err != nil {
 		return err

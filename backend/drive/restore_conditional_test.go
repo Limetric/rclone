@@ -97,11 +97,17 @@ func TestRestoreReconcilesConcurrentNameCollision(t *testing.T) {
 				require.False(t, trashed)
 			case "racing name":
 				require.ErrorIs(t, err, fs.ErrExist)
+				var collision *RestoreCollision
+				require.ErrorAs(t, err, &collision)
+				require.EqualValues(t, 9, collision.TrashRevision)
 				require.True(t, trashed)
 				require.Equal(t, 1, trashCalls)
 			case "racing edit":
 				require.Error(t, err)
-				require.NotErrorIs(t, err, fs.ErrExist)
+				require.ErrorIs(t, err, fs.ErrExist)
+				var collision *RestoreCollision
+				require.ErrorAs(t, err, &collision)
+				require.Zero(t, collision.TrashRevision)
 				require.False(t, trashed)
 				require.Zero(t, trashCalls)
 			}
