@@ -4,11 +4,33 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
 	"path"
 	"strings"
 
 	rfs "github.com/rclone/rclone/fs"
+	"google.golang.org/api/googleapi"
 )
+
+// ExplicitTrashState reads the visibility and revision of a previously known
+// file ID without resolving its former path, which another file may occupy.
+func (f *Fs) ExplicitTrashState(ctx context.Context, id string) (trashed bool, revision int64, err error) {
+	if id == "" || isShortcutID(id) {
+		return false, 0, errors.New("invalid Drive Trash identity")
+	}
+	info, err := f.getFile(ctx, id, "id,version,trashed,explicitlyTrashed")
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
+		return false, 0, rfs.ErrorObjectNotFound
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if info.Id != id || info.Version <= 0 {
+		return false, 0, errors.New("Drive did not confirm the requested identity")
+	}
+	return info.Trashed && info.ExplicitlyTrashed, info.Version, nil
+}
 
 // CheckRestoreDestination validates a Finder Put Back receipt and the current
 // contents of its original parent. Drive itself allows duplicate names.
