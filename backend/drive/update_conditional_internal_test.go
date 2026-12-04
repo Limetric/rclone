@@ -110,8 +110,9 @@ func TestTrashIfUnchanged(t *testing.T) {
 		reply                string
 		wantTrash, wantError bool
 	}{
-		{name: "accepted", status: 200, reply: `{"id":"file","labels":{"trashed":true}}`, wantTrash: true},
+		{name: "accepted", status: 200, reply: `{"id":"file","version":"10","labels":{"trashed":true}}`, wantTrash: true},
 		{name: "concurrent change", status: 412},
+		{name: "unchanged revision", status: 200, reply: `{"id":"file","version":"7","labels":{"trashed":true}}`, wantError: true},
 		{name: "wrong id", status: 200, reply: `{"id":"new","labels":{"trashed":true}}`, wantError: true},
 		{name: "unconfirmed", status: 200, reply: `{"id":"file"}`, wantError: true},
 		{name: "multiple parents", parents: []string{"a", "b"}},
@@ -138,6 +139,11 @@ func TestTrashIfUnchanged(t *testing.T) {
 			require.Empty(t, calls)
 			trashed, err = o.TrashIfUnchanged(ctx, o.Revision())
 			assert.Equal(t, tc.wantTrash, trashed)
+			if trashed {
+				require.EqualValues(t, 10, o.Revision())
+			} else {
+				require.EqualValues(t, 7, o.Revision())
+			}
 			assert.Equal(t, tc.wantError, err != nil)
 			if tc.parents == nil {
 				assert.Equal(t, []string{"GET /drive/v2/files/file", "POST /drive/v2/files/file/trash"}, calls)

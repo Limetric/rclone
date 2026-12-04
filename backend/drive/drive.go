@@ -4579,7 +4579,7 @@ func (o *Object) TrashIfUnchanged(ctx context.Context, expectedVersion int64) (b
 	if err != nil || tag == "" {
 		return false, err
 	}
-	call := svc.Files.Trash(o.id).SupportsAllDrives(true).Fields("id,labels/trashed").Context(ctx)
+	call := svc.Files.Trash(o.id).SupportsAllDrives(true).Fields("id,version,labels/trashed").Context(ctx)
 	o.addResourceKey(call.Header())
 	call.Header().Set("If-Match", tag)
 	var after *drive_v2.File
@@ -4594,9 +4594,11 @@ func (o *Object) TrashIfUnchanged(ctx context.Context, expectedVersion int64) (b
 	if err != nil {
 		return false, err
 	}
-	if after.Id != o.id || after.Labels == nil || !after.Labels.Trashed {
+	if after.Id != o.id || after.Version <= expectedVersion || after.Labels == nil || !after.Labels.Trashed {
 		return false, errors.New("Drive did not confirm moving the file to trash")
 	}
+	// Use the mutation response so a later lookup cannot substitute someone else's revision.
+	o.version = after.Version
 	return true, nil
 }
 
