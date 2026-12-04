@@ -171,3 +171,28 @@ func (o *Object) confirmRestore(ctx context.Context, revision int64) error {
 	}
 	return nil
 }
+
+// DeleteTrashedIfUnchanged permanently removes only an explicitly trashed
+// regular file. The strong tag comes from the same revision Finder observed.
+func (f *Fs) DeleteTrashedIfUnchanged(ctx context.Context, remote, id string, revision int64) (bool, error) {
+	o, err := f.trashedObject(ctx, remote, id)
+	if err != nil {
+		return false, err
+	}
+	if revision <= 0 || o.Revision() != revision {
+		return false, nil
+	}
+	svc, tag, err := o.conditionalSnapshot(ctx)
+	if err != nil || tag == "" {
+		return false, err
+	}
+	call := svc.Files.Delete(id).SupportsAllDrives(true).Context(ctx)
+	o.addResourceKey(call.Header())
+	call.Header().Set("If-Match", tag)
+	err = call.Do()
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
+		return false, nil
+	}
+	return err == nil, err
+}

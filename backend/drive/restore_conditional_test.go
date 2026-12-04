@@ -114,3 +114,42 @@ func TestRestoreReconcilesConcurrentNameCollision(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteTrashedFileRequiresObservedRevisionAtCommit(t *testing.T) {
+	for _, raced := range []bool{false, true} {
+		ctx := t.Context()
+		var requests int
+		client := &http.Client{Transport: conditionalTestTransport(func(req *http.Request) (*http.Response, error) {
+			code, body := 200, ""
+			switch req.Method + " " + req.URL.Path {
+			case "GET /drive/v3/files/original":
+				body = `{"id":"original","name":"report","version":"7","trashed":true,"explicitlyTrashed":true,"parents":["parent"],"md5Checksum":"abc","mimeType":"text/plain"}`
+			case "GET /drive/v2/files/original":
+				body = `{"version":"7","etag":"\"observed\""}`
+			case "DELETE /drive/v2/files/original":
+				require.Equal(t, `"observed"`, req.Header.Get("If-Match"))
+				requests++
+				code = http.StatusNoContent
+				if raced {
+					code = http.StatusPreconditionFailed
+					body = `{"error":{"code":412,"message":"changed"}}`
+				}
+			default:
+				return nil, fmt.Errorf("unexpected %s %s", req.Method, req.URL.Path)
+			}
+			return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}
+		svc, err := driveapi.NewService(ctx, option.WithHTTPClient(client))
+		require.NoError(t, err)
+		f := &Fs{dirResourceKeys: new(sync.Map), client: client, svc: svc, pacer: rfs.NewPacer(ctx, pacer.NewGoogleDrive()), rootFolderID: "parent"}
+		f.dirCache = dircache.New("", "parent", f)
+		deleted, err := f.DeleteTrashedIfUnchanged(ctx, "report", "original", 6)
+		require.NoError(t, err)
+		require.False(t, deleted)
+		require.Zero(t, requests)
+		deleted, err = f.DeleteTrashedIfUnchanged(ctx, "report", "original", 7)
+		require.NoError(t, err)
+		require.Equal(t, !raced, deleted)
+		require.Equal(t, 1, requests)
+	}
+}
