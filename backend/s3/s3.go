@@ -1180,6 +1180,7 @@ type Object struct {
 	// that in you need to call readMetaData
 	fs           *Fs               // what this object is part of
 	remote       string            // The remote path
+	etag         string            // server validator from the same listing or HEAD as the object
 	md5          string            // md5sum of the object
 	bytes        int64             // size of the object
 	lastModified time.Time         // Last modified
@@ -4110,8 +4111,12 @@ func (o *Object) Remote() string {
 
 var matchMd5 = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// ConditionalETag returns the opaque server validator, including multipart ETags.
+func (o *Object) ConditionalETag() string { return o.etag }
+
 // Set the MD5 from the etag
 func (o *Object) setMD5FromEtag(etag string) {
+	o.etag = etag
 	if o.fs.etagIsNotMD5 {
 		o.md5 = ""
 		return
