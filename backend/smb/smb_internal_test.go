@@ -231,3 +231,42 @@ func TestUserDefault(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "", ri.Options.Get("user").Default)
 }
+
+func TestMoveIfObserved(t *testing.T) {
+	f := testSMBRemote(t)
+	ctx := t.Context()
+	dir := fmt.Sprintf("rclone-test-observed-%d", time.Now().UnixNano())
+	require.NoError(t, f.Mkdir(ctx, dir))
+	t.Cleanup(func() { _ = f.Rmdir(context.Background(), dir) })
+	src, dest := dir+"/file", dir+"/renamed"
+	put := func(name, contents string) fs.Object {
+		obj, err := f.Put(ctx, strings.NewReader(contents), object.NewStaticObjectInfo(name, time.Now(), int64(len(contents)), true, nil, nil))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = obj.Remove(context.Background()) })
+		return obj
+	}
+	observe := func(name string) (string, int64) {
+		entries, err := f.List(ctx, dir)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			if entry.Remote() == name {
+				return entry.(*Object).MoveObservation()
+			}
+		}
+		t.Fatalf("entry missing: %s", name)
+		return "", 0
+	}
+	put(src, "original")
+	id, rev := observe(src)
+	require.NotEmpty(t, id)
+	require.Positive(t, rev)
+	require.ErrorIs(t, f.MoveIfObserved(ctx, src, dest, id, rev-1), ErrMoveSourceChanged)
+	other := put(dest, "another file")
+	require.ErrorIs(t, f.MoveIfObserved(ctx, src, dest, id, rev), fs.ErrorDirExists)
+	require.NoError(t, other.Remove(ctx))
+	require.NoError(t, f.MoveIfObserved(ctx, src, dest, id, rev))
+	movedID, _ := observe(dest)
+	require.Equal(t, id, movedID)
+	put(src, "replacement")
+	require.ErrorIs(t, f.MoveIfObserved(ctx, src, dir+"/unoccupied", id, rev), ErrMoveSourceChanged)
+}

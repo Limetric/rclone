@@ -285,4 +285,4 @@ require (
 	golang.org/x/term v0.47.0
 )
 
-replace github.com/cloudsoda/go-smb2 => github.com/Limetric/go-smb2 v0.0.0-20261204082346-266c989951c5
+replace github.com/cloudsoda/go-smb2 => github.com/Limetric/go-smb2 v0.0.0-20261204153628-fa6bf3deda39
