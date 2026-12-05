@@ -3172,14 +3172,23 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 	id, err := f.dirCache.FindDir(ctx, remote, false)
 	if err == nil {
 		fs.Debugf(f, "attempting to share directory '%s'", remote)
-		id = shortcutID(id)
 	} else {
 		fs.Debugf(f, "attempting to share single file '%s'", remote)
 		o, err := f.NewObject(ctx, remote)
 		if err != nil {
 			return "", err
 		}
-		id = shortcutID(o.(fs.IDer).ID())
+		id = o.(fs.IDer).ID()
+	}
+
+	return f.PublicLinkByID(ctx, id)
+}
+
+// PublicLinkByID shares the selected entry without resolving its path again.
+func (f *Fs) PublicLinkByID(ctx context.Context, id string) (string, error) {
+	id = shortcutID(id)
+	if id == "" {
+		return "", errors.New("missing Google Drive file ID")
 	}
 
 	permission := &drive.Permission{
@@ -3188,10 +3197,10 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 		Type:               "anyone",
 	}
 
-	err = f.pacer.Call(func() (bool, error) {
+	err := f.pacer.Call(func() (bool, error) {
 		// TODO: On TeamDrives this might fail if lacking permissions to change ACLs.
 		// Need to either check `canShare` attribute on the object or see if a sufficient permission is already present.
-		_, err = f.svc.Permissions.Create(id, permission).
+		_, err := f.svc.Permissions.Create(id, permission).
 			Fields("").
 			SupportsAllDrives(true).
 			EnforceExpansiveAccess(f.opt.EnforceExpansiveAccess).
