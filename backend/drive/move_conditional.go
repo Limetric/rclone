@@ -14,7 +14,14 @@ import (
 // Drive permits duplicate names. A nonzero revision means the patch was
 // accepted, including when a subsequent listing discovers a competing file.
 func (o *Object) MoveIfUnchanged(ctx context.Context, remote, parentID string, revision int64) (int64, error) {
-	if o.version != revision || revision <= 0 || o.id == "" || len(o.parents) != 1 || o.parents[0] == "" ||
+	if o.md5sum == "" {
+		return 0, errors.New("Drive move requires a regular file")
+	}
+	return o.baseObject.moveMetadata(ctx, remote, parentID, revision, o.version, "")
+}
+
+func (o *baseObject) moveMetadata(ctx context.Context, remote, parentID string, revision, observed int64, suffix string) (int64, error) {
+	if observed != revision || revision <= 0 || o.id == "" || len(o.parents) != 1 || o.parents[0] == "" ||
 		o.fs.opt.TrashedOnly || isShortcutID(parentID) {
 		return 0, errors.New("Drive move requires a known file revision and parent")
 	}
@@ -38,17 +45,21 @@ func (o *Object) MoveIfUnchanged(ctx context.Context, remote, parentID string, r
 	}
 	dir, _ := path.Split(remote)
 	dir = strings.TrimSuffix(dir, "/")
+	nativeName, ok := strings.CutSuffix(leaf, suffix)
+	if !ok || nativeName == "" {
+		return 0, errors.New("keep the Google document shortcut extension when renaming it")
+	}
 	if _, err := o.fs.checkDestinationName(ctx, dir, leaf, o.id, revision); err != nil {
 		return 0, err
 	}
-	svc, tag, err := o.conditionalSnapshot(ctx)
+	svc, tag, err := o.metadataSnapshot(ctx, observed)
 	if err != nil {
 		return 0, err
 	}
 	if tag == "" {
 		return 0, errors.New("Drive move source revision changed")
 	}
-	title := o.fs.opt.Enc.FromStandardName(leaf)
+	title := o.fs.opt.Enc.FromStandardName(nativeName)
 	call := svc.Files.Patch(o.id, &drivev2.File{Title: title}).SupportsAllDrives(true).
 		Fields("id,title,parents/id,version").Context(ctx)
 	if o.parents[0] != parent {
