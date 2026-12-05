@@ -1022,6 +1022,12 @@ func (f *Fs) getRootID(ctx context.Context) (string, error) {
 //
 // Search params: https://developers.google.com/drive/search-parameters
 func (f *Fs) list(ctx context.Context, dirIDs []string, title string, directoriesOnly, filesOnly, trashedOnly, includeAll bool, fn listFn) (found bool, err error) {
+	return f.listName(ctx, dirIDs, title, directoriesOnly, filesOnly, trashedOnly, includeAll, false, fn)
+}
+
+// nameCandidates retains case variants and native document export candidates
+// so a caller can check for ambiguity in its own filename namespace.
+func (f *Fs) listName(ctx context.Context, dirIDs []string, title string, directoriesOnly, filesOnly, trashedOnly, includeAll, nameCandidates bool, fn listFn) (found bool, err error) {
 	var query []string
 	if !includeAll {
 		q := "trashed=" + strconv.FormatBool(trashedOnly)
@@ -1080,7 +1086,7 @@ func (f *Fs) list(ctx context.Context, dirIDs []string, title string, directorie
 			// for the filename without the extension.
 			// Assume that export extensions don't contain escape sequences.
 			for _, ext := range f.exportExtensions {
-				if strings.HasSuffix(searchTitle, ext) {
+				if strings.HasSuffix(searchTitle, ext) || (nameCandidates && len(searchTitle) >= len(ext) && strings.EqualFold(searchTitle[len(searchTitle)-len(ext):], ext)) {
 					stems = append(stems, title[:len(title)-len(ext)])
 					_, _ = fmt.Fprintf(&titleQuery, " or name='%s'", searchTitle[:len(searchTitle)-len(ext)])
 				}
@@ -1150,6 +1156,9 @@ OUTER:
 		if err != nil {
 			return false, fmt.Errorf("couldn't list directory: %w", err)
 		}
+		if files.IncompleteSearch && nameCandidates {
+			return false, errors.New("incomplete Drive name search")
+		}
 		if files.IncompleteSearch {
 			fs.Errorf(f, "search result INCOMPLETE")
 		}
@@ -1180,7 +1189,7 @@ OUTER:
 			}
 			// Check the case of items is correct since
 			// the `=` operator is case insensitive.
-			if title != "" && title != item.Name {
+			if !nameCandidates && title != "" && title != item.Name {
 				found := slices.Contains(stems, item.Name)
 				if !found {
 					continue
@@ -3182,6 +3191,31 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 	}
 
 	return f.PublicLinkByID(ctx, id)
+}
+
+// PublicLinkCandidates visits the entries whose displayed names may match
+// leaf in a verified parent. An empty parentID selects the configured root.
+func (f *Fs) PublicLinkCandidates(ctx context.Context, parentID, dir, leaf string, visit func(fs.DirEntries) error) error {
+	if parentID == "" {
+		var err error
+		parentID, err = f.dirCache.FindDir(ctx, "", false)
+		if err != nil {
+			return err
+		}
+	}
+	var entryErr error
+	_, err := f.listName(ctx, []string{actualID(parentID)}, leaf, false, false, f.opt.TrashedOnly, false, true, func(item *drive.File) bool {
+		var entry fs.DirEntry
+		entry, entryErr = f.itemToDirEntry(ctx, path.Join(dir, item.Name), item)
+		if entryErr == nil && entry != nil {
+			entryErr = visit(fs.DirEntries{entry})
+		}
+		return entryErr != nil
+	})
+	if err != nil {
+		return err
+	}
+	return entryErr
 }
 
 // PublicLinkByID shares the selected entry without resolving its path again.
