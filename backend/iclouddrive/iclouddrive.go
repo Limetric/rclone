@@ -11,7 +11,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -69,6 +71,7 @@ type Fs struct {
 	icloud   *api.Client
 	service  *api.DriveService
 	pacer    *fs.Pacer // pacer for API calls
+	lists    *listingQueue
 }
 
 // Object describes an icloud drive object
@@ -196,27 +199,92 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 	return f.purgeCheck(ctx, dir, false)
 }
 
-func (f *Fs) listAll(ctx context.Context, dirID string) (items []*api.DriveItem, err error) {
-	var item *api.DriveItem
-	var resp *http.Response
+// A short collection window lets concurrent VFS misses share one paced
+// request. No worker survives the reads and no results outlive the batch.
+type listingQueue struct {
+	mu      sync.Mutex
+	pending *listingBatch
+}
 
-	if err = f.pacer.Call(func() (bool, error) {
-		id, _ := f.parseNormalizedID(dirID)
-		item, resp, err = f.service.GetItemByDriveID(ctx, id, true)
-		return shouldRetry(ctx, resp, err)
-	}); err != nil {
+type listingBatch struct {
+	cancel  <-chan struct{}
+	ids     []string
+	done    chan struct{}
+	folders []*api.DriveItem
+	err     error
+}
+
+func (f *Fs) listFolder(ctx context.Context, id string) (*api.DriveItem, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	q := f.lists
+	q.mu.Lock()
+	b := q.pending
+	// Keep independent cancellation scopes separate. Each caller decodes
+	// names in place, so never give two callers the same folder object.
+	if b != nil && b.cancel == ctx.Done() && len(b.ids) < 8 && !slices.Contains(b.ids, id) {
+		b.ids = append(b.ids, id)
+		q.mu.Unlock()
+		<-b.done
+	} else {
+		b = &listingBatch{cancel: ctx.Done(), ids: []string{id}, done: make(chan struct{})}
+		q.pending = b
+		q.mu.Unlock()
+		select {
+		case <-time.After(8 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		q.mu.Lock()
+		if q.pending == b {
+			q.pending = nil
+		}
+		q.mu.Unlock()
+		b.err = ctx.Err()
+		if b.err == nil {
+			b.err = f.pacer.Call(func() (bool, error) {
+				folders, resp, err := f.service.GetItemsByDriveID(ctx, b.ids, true)
+				b.folders = folders
+				return shouldRetry(ctx, resp, err)
+			})
+		}
+		close(b.done)
+	}
+	if b.err != nil {
+		return nil, b.err
+	}
+	// Response order is not guaranteed. Missing and failed results must
+	// never become successful empty listings in the VFS.
+	var match *api.DriveItem
+	for _, folder := range b.folders {
+		if folder == nil || folder.Drivewsid != id {
+			continue
+		}
+		if match != nil {
+			return nil, errors.New("duplicate iCloud folder response")
+		}
+		match = folder
+	}
+	if match == nil || (match.Status != "" && match.Status != "OK") {
+		return nil, errors.New("missing or failed iCloud folder response")
+	}
+	return match, nil
+}
 
-	items = item.Items
-
-	for i, item := range items {
+func (f *Fs) listAll(ctx context.Context, dirID string) (items []*api.DriveItem, err error) {
+	id, _ := f.parseNormalizedID(dirID)
+	folder, err := f.listFolder(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range folder.Items {
+		if item == nil {
+			return nil, errors.New("invalid iCloud folder entry")
+		}
 		item.Name = f.opt.Enc.ToStandardName(item.Name)
 		item.Extension = f.opt.Enc.ToStandardName(item.Extension)
-		items[i] = item
 	}
-
-	return items, nil
+	return folder.Items, nil
 }
 
 // List implements fs.Fs.
@@ -240,6 +308,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		if item.IsFolder() {
 			jid := f.putFolderCache(id, item.Etag, remote)
 			d := fs.NewDir(remote, item.DateModified).SetID(jid).SetSize(item.AssetQuota)
+			if item.NumberOfItems != nil {
+				d.SetItems(*item.NumberOfItems)
+			}
 			entries = append(entries, d)
 		} else {
 			o, err := f.NewObjectFromDriveItem(ctx, remote, item)
@@ -689,6 +760,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		root:   root,
 		icloud: icloud,
 		rootID: "FOLDER::com.apple.CloudDocs::root",
+		lists:  &listingQueue{},
 		opt:    *opt,
 		m:      m,
 		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
