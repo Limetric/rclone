@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -285,4 +286,23 @@ func TestMoveIdentityIgnoresSynthesizedCreationTime(t *testing.T) {
 	require.NotEmpty(t, id)
 	require.Equal(t, id, after)
 	require.Equal(t, revision, version)
+}
+
+func TestBoundedReadDir(t *testing.T) {
+	for _, n := range []int{0, 2, 3} {
+		entries, err := boundedReadDir(func(count int) ([]os.FileInfo, error) {
+			require.Equal(t, 3, count)
+			if n == 0 {
+				return nil, io.EOF
+			}
+			return make([]os.FileInfo, n), nil
+		}, 2)
+		if n > 2 {
+			require.ErrorIs(t, err, fs.ErrorListLimit)
+			require.Empty(t, entries)
+		} else {
+			require.NoError(t, err)
+			require.Len(t, entries, n)
+		}
+	}
 }

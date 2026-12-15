@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-var errPrefetchLimit = errors.New("directory exceeds prefetch budget")
-
 // boundedFS keeps DirSorted's normal filtering and sorting, but interrupts
 // streaming backends before they collect a whole large directory.
 type boundedFS struct {
@@ -20,6 +18,9 @@ type boundedFS struct {
 }
 
 func (f boundedFS) List(ctx context.Context, path string) (fs.DirEntries, error) {
+	if bounded, ok := f.Fs.(fs.BoundedLister); ok {
+		return bounded.ListBounded(ctx, path, f.limit)
+	}
 	var entries fs.DirEntries
 	if pages := f.Features().ListP; pages != nil {
 		err := pages(ctx, path, func(batch fs.DirEntries) error {
@@ -27,7 +28,7 @@ func (f boundedFS) List(ctx context.Context, path string) (fs.DirEntries, error)
 				return err
 			}
 			if len(entries)+len(batch) > f.limit {
-				return errPrefetchLimit
+				return fs.ErrorListLimit
 			}
 			entries = append(entries, batch...)
 			return nil
@@ -37,7 +38,7 @@ func (f boundedFS) List(ctx context.Context, path string) (fs.DirEntries, error)
 	// The parent advertised a small count. Reject stale estimates too.
 	entries, err := f.Fs.List(ctx, path)
 	if err == nil && len(entries) > f.limit {
-		return nil, errPrefetchLimit
+		return nil, fs.ErrorListLimit
 	}
 	return entries, err
 }
@@ -65,14 +66,15 @@ func (v *VFS) Prefetch(ctx context.Context, paths []string, limit int) error {
 				return nil
 			}
 			count := d.entry.Items()
-			if count > int64(limit) || (count < 0 && d.f.Features().ListP == nil) {
+			_, bounded := d.f.(fs.BoundedLister)
+			if count > int64(limit) || (count < 0 && !bounded && d.f.Features().ListP == nil) {
 				return nil
 			}
 			if err := batch.Err(); err != nil {
 				return err
 			}
 			entries, err := list.DirSorted(batch, boundedFS{d.f, limit}, false, d.path)
-			if errors.Is(err, errPrefetchLimit) {
+			if errors.Is(err, fs.ErrorListLimit) {
 				return nil
 			}
 			if err != nil {

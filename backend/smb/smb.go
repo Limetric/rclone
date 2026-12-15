@@ -510,6 +510,58 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	if err != nil {
 		return entries, translateError(err, true)
 	}
+	return f.dirEntries(dir, share, _path, dirents), nil
+}
+
+// ListBounded reads one entry past the budget to distinguish a complete
+// directory from a prefix. Never return a canceled handle to the pool.
+func (f *Fs) ListBounded(ctx context.Context, dir string, limit int) (fs.DirEntries, error) {
+	share, sub := f.split(dir)
+	if share == "" || limit <= 0 {
+		return nil, fs.ErrorListLimit
+	}
+	cn, err := f.getConnection(ctx, share)
+	if err != nil {
+		return nil, err
+	}
+	// A canceled Open or Close can leave a handle on the server. Discard
+	// that connection instead of probing it with an uncancellable Echo.
+	reuse := false
+	defer func() {
+		if reuse {
+			f.putConnection(&cn, nil)
+		} else {
+			_ = (*cn.conn).Close()
+		}
+	}()
+	handle, err := cn.smbShare.WithContext(ctx).Open(f.toSambaPath(sub))
+	if err != nil {
+		return nil, err
+	}
+	infos, err := boundedReadDir(handle.Readdir, limit)
+	closeErr := handle.Close()
+	reuse = closeErr == nil && ctx.Err() == nil
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return f.dirEntries(dir, share, sub, infos), nil
+}
+
+func boundedReadDir(read func(int) ([]os.FileInfo, error), limit int) ([]os.FileInfo, error) {
+	infos, err := read(limit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(infos) > limit {
+		return nil, fs.ErrorListLimit
+	}
+	return infos, nil
+}
+
+func (f *Fs) dirEntries(dir, share, _path string, dirents []os.FileInfo) (entries fs.DirEntries) {
 	for _, file := range dirents {
 		nfn := f.toNativePath(file.Name())
 		if file.IsDir() {
@@ -519,7 +571,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 	}
 
-	return entries, nil
+	return entries
 }
 
 // About returns things about remaining and used spaces

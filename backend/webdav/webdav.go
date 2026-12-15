@@ -370,6 +370,15 @@ func (f *Fs) callPropfind(ctx context.Context, opts *rest.Opts, result *api.Mult
 	if err != nil {
 		return resp, err
 	}
+	// DecodeXML drains the body on exit, so the cap must also cover the drain.
+	var limited *io.LimitedReader
+	if budget, ok := ctx.Value(propfindBudget{}).(int64); ok {
+		limited = &io.LimitedReader{R: resp.Body, N: budget}
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{limited, resp.Body}
+	}
 	// Keep the start of the body to look for the error in
 	start := make([]byte, 4096)
 	n, _ := io.ReadFull(resp.Body, start)
@@ -380,6 +389,9 @@ func (f *Fs) callPropfind(ctx context.Context, opts *rest.Opts, result *api.Mult
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(start), body), body}
 	err = rest.DecodeXML(resp, result)
+	if limited != nil && limited.N == 0 {
+		return resp, fs.ErrorListLimit
+	}
 	if err != nil && bytes.Contains(start, sabreNotFound) {
 		return resp, &api.Error{
 			Exception:  string(sabreNotFound),
@@ -989,6 +1001,25 @@ func (f *Fs) listAll(ctx context.Context, dir string, directoriesOnly bool, file
 		}
 	}
 	return
+}
+
+type propfindBudget struct{}
+
+// ListBounded also caps XML bytes because PROPFIND buffers the entire
+// multistatus response before ListP can deliver its first callback.
+func (f *Fs) ListBounded(ctx context.Context, dir string, limit int) (fs.DirEntries, error) {
+	if limit <= 0 {
+		return nil, fs.ErrorListLimit
+	}
+	ctx = context.WithValue(ctx, propfindBudget{}, (int64(limit)+1)*4096)
+	entries, err := f.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) > limit {
+		return nil, fs.ErrorListLimit
+	}
+	return entries, nil
 }
 
 // List the objects and directories in dir into entries.  The
