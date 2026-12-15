@@ -392,11 +392,26 @@ func (f *Fs) itemToDirEntry(ctx context.Context, remote string, object *api.Reso
 // This should return ErrDirNotFound if the directory isn't
 // found.
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
+	return f.list(ctx, dir, 0)
+}
+
+// ListBounded fits the whole directory and an overflow sentinel in one page.
+func (f *Fs) ListBounded(ctx context.Context, dir string, limit int) (fs.DirEntries, error) {
+	if limit <= 0 {
+		return nil, fs.ErrorListLimit
+	}
+	return f.list(ctx, dir, limit)
+}
+
+func (f *Fs) list(ctx context.Context, dir string, budget int) (entries fs.DirEntries, err error) {
 	root := f.dirPath(dir)
 
 	var limit uint64 = 1000 // max number of objects per request
-	var itemsCount uint64   // number of items per page in response
-	var offset uint64       // for the next page of requests
+	if budget > 0 {
+		limit = min(limit, uint64(budget)+1)
+	}
+	var itemsCount uint64 // number of items per page in response
+	var offset uint64     // for the next page of requests
 
 	for {
 		opts := &api.ResourceInfoRequestOptions{
@@ -414,7 +429,16 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			}
 			return nil, err
 		}
+		if info.ResourceType == "file" {
+			return nil, fs.ErrorIsFile
+		}
+		if info.Embedded == nil {
+			return nil, errors.New("missing Yandex directory listing")
+		}
 		itemsCount = uint64(len(info.Embedded.Items))
+		if budget > 0 && (itemsCount > uint64(budget) || info.Embedded.Total == nil || *info.Embedded.Total != itemsCount) {
+			return nil, fs.ErrorListLimit
+		}
 
 		if info.ResourceType == "dir" {
 			//list all subdirs
@@ -429,14 +453,12 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 					entries = append(entries, entry)
 				}
 			}
-		} else if info.ResourceType == "file" {
-			return nil, fs.ErrorIsFile
 		}
 
 		//offset for the next page of items
 		offset += itemsCount
 		//check if we reached end of list
-		if itemsCount < limit {
+		if budget > 0 || itemsCount < limit {
 			break
 		}
 	}
