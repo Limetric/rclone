@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+// BoundedLister can stop speculative directory reads before downloading
+// an unbounded response. Return ErrorListLimit instead of partial entries.
+type BoundedLister interface {
+	ListBounded(ctx context.Context, dir string, limit int) (DirEntries, error)
+}
+
 // Features describe the optional features of the Fs
 type Features struct {
 	// Feature flags, whether Fs

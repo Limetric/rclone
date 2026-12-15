@@ -871,7 +871,11 @@ func (f *Fs) newSftpClient(client sshClient, opts ...sftp.ClientOption) (*sftp.C
 	if err != nil {
 		return nil, err
 	}
-	err = f.setEnv(s)
+	return f.startSftpSession(s, nil, opts...)
+}
+
+func (f *Fs) startSftpSession(s sshSession, budget *io.LimitedReader, opts ...sftp.ClientOption) (*sftp.Client, error) {
+	err := f.setEnv(s)
 	if err != nil {
 		return nil, err
 	}
@@ -901,6 +905,10 @@ func (f *Fs) newSftpClient(client sshClient, opts ...sftp.ClientOption) (*sftp.C
 		sftp.MaxPacketUnchecked(int(f.opt.ChunkSize)),
 		sftp.MaxConcurrentRequestsPerFile(f.opt.Concurrency),
 	)
+	if budget != nil {
+		budget.R = pr
+		pr = budget
+	}
 	return sftp.NewClientPipe(pr, pw, opts...)
 }
 
@@ -1824,6 +1832,70 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 		return nil, fmt.Errorf("error listing %q: %w", dir, err)
 	}
+	return f.dirEntries(ctx, dir, infos), nil
+}
+
+// ListBounded isolates the response cap on a separate channel. The pooled
+// SFTP client may still be serving open files and must never be interrupted.
+func (f *Fs) ListBounded(ctx context.Context, dir string, limit int) (fs.DirEntries, error) {
+	if limit <= 0 || len(f.opt.SSH) > 0 {
+		return nil, fs.ErrorListLimit
+	}
+	c, err := f.getSftpConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer f.putSftpConnection(&c, nil)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s, err := c.sshClient.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	closeSession := sync.OnceFunc(func() { _ = s.Close() })
+	defer closeSession()
+	stop := context.AfterFunc(ctx, closeSession)
+	defer stop()
+	// ReadDirContext has no entry limit. Cap the wire response as well as
+	// checking the decoded count. Include room for protocol setup.
+	budget := &io.LimitedReader{N: 4096 + int64(limit)*512}
+	client, err := f.startSftpSession(s, budget)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	root := f.remotePath(dir)
+	if root == "" {
+		root = "."
+	}
+	infos, err := client.ReadDirContext(ctx, root)
+	closeSession()
+	_ = client.Close()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if budget.N == 0 || len(infos) > limit {
+		return nil, fs.ErrorListLimit
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Following links would add an unbounded series of separate stat calls.
+	if !f.opt.SkipLinks {
+		for _, info := range infos {
+			if !info.Mode().IsRegular() && !info.IsDir() {
+				return nil, fs.ErrorListLimit
+			}
+		}
+	}
+	return f.dirEntries(ctx, dir, infos), nil
+}
+
+func (f *Fs) dirEntries(ctx context.Context, dir string, infos []os.FileInfo) (entries fs.DirEntries) {
+	var err error
 	for _, info := range infos {
 		remote := path.Join(dir, f.opt.Enc.ToStandardName(info.Name()))
 		// If file is a symlink (not a regular file is the best cross platform test we can do), do a stat to
@@ -1854,7 +1926,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			entries = append(entries, o)
 		}
 	}
-	return entries, nil
+	return entries
 }
 
 // Put data from <in> into a new remote sftp file object described by <src.Remote()> and <src.ModTime(ctx)>
