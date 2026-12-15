@@ -308,6 +308,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		if item.IsFolder() {
 			jid := f.putFolderCache(id, item.Etag, remote)
 			d := fs.NewDir(remote, item.DateModified).SetID(jid).SetSize(item.AssetQuota)
+			if item.NumberOfItems != nil {
+				d.SetItems(*item.NumberOfItems)
+			}
 			entries = append(entries, d)
 		} else {
 			o, err := f.NewObjectFromDriveItem(ctx, remote, item)

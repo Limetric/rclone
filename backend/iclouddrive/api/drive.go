@@ -846,7 +846,7 @@ type DriveItem struct {
 	ShareAliasCount     int64        `json:"shareAliasCount"`
 	DirectChildrenCount int64        `json:"directChildrenCount"`
 	Items               []*DriveItem `json:"items"`
-	NumberOfItems       int64        `json:"numberOfItems"`
+	NumberOfItems       *int64       `json:"numberOfItems,omitempty"`
 	Status              string       `json:"status"`
 	Extension           string       `json:"extension,omitempty"`
 	DateModified        time.Time    `json:"dateModified"`

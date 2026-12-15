@@ -541,6 +541,11 @@ func (d *Dir) _readDir() error {
 		return err
 	}
 
+	return d._cacheListing(entries)
+}
+
+// _cacheListing installs a complete sorted listing with d.mu held.
+func (d *Dir) _cacheListing(entries fs.DirEntries) error {
 	if d.vfs.Opt.BlockNormDupes { // do this only if requested, as it will have a performance hit
 		ci := fs.GetConfig(d.vfs.ctx)
 
@@ -570,7 +575,7 @@ func (d *Dir) _readDir() error {
 		entries = filteredEntries
 	}
 
-	err = d._readDirFromEntries(entries, nil, time.Time{})
+	err := d._readDirFromEntries(entries, nil, time.Time{})
 	if err != nil {
 		return err
 	}

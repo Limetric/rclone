@@ -53,7 +53,7 @@ func TestBatchVFSListings(t *testing.T) {
 			folder := api.DriveItem{Drivewsid: id, Type: "FOLDER", Status: "OK"}
 			if id == "root" {
 				for _, name := range []string{"a", "b", "c"} {
-					folder.Items = append(folder.Items, &api.DriveItem{Drivewsid: name, Name: name, Type: "FOLDER", Etag: "tag"})
+					folder.Items = append(folder.Items, &api.DriveItem{Drivewsid: name, Name: name, Type: "FOLDER", Etag: "tag", NumberOfItems: new(int64(1))})
 				}
 			} else {
 				folder.Items = []*api.DriveItem{{Name: id, Extension: "txt", Type: "FILE"}}
@@ -72,6 +72,10 @@ func TestBatchVFSListings(t *testing.T) {
 	defer v.Shutdown()
 	_, err := v.ReadDir("")
 	require.NoError(t, err)
+	require.NoError(t, v.Prefetch(t.Context(), []string{"a", "b", "c"}, 256))
+	mu.Lock()
+	assert.Len(t, requests, 2)
+	mu.Unlock()
 	var wg sync.WaitGroup
 	for _, dir := range []string{"a", "b", "c"} {
 		wg.Go(func() {
