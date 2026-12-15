@@ -36,7 +36,9 @@ func TestPrefetchBudget(t *testing.T) {
 		}
 		return nil
 	}
-	require.NoError(t, v.Prefetch(t.Context(), []string{"dir"}, 2))
+	rows, err := v.PrefetchListings(t.Context(), []string{"dir"}, 2)
+	require.NoError(t, err)
+	require.Nil(t, rows[0])
 	require.Equal(t, 3, calls)
 	require.True(t, d.read.IsZero())
 	require.Empty(t, d.items)
@@ -51,6 +53,12 @@ func TestPrefetchBudget(t *testing.T) {
 	f.features.ListP = func(ctx context.Context, path string, cb fs.ListRCallback) error {
 		return cb(fs.DirEntries{fs.NewDir("dir/child", t1)})
 	}
-	require.NoError(t, v.Prefetch(t.Context(), []string{"dir"}, 2))
-	require.Contains(t, d.items, "child")
+	rows, err = v.PrefetchListings(t.Context(), []string{"dir", "missing"}, 2)
+	require.NoError(t, err)
+	require.Nil(t, rows[1])
+	require.Len(t, rows[0], 1)
+	require.Equal(t, d.items["child"], rows[0][0])
+	rows, err = v.PrefetchListings(t.Context(), []string{"dir"}, 2)
+	require.NoError(t, err)
+	require.Nil(t, rows[0], "warm folders should not refresh persistent timestamps")
 }

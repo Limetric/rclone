@@ -46,13 +46,22 @@ func (f boundedFS) List(ctx context.Context, path string) (fs.DirEntries, error)
 // Prefetch warms already-discovered directories, sharing one cancellation
 // scope so backends can batch requests. Only complete listings enter the cache.
 func (v *VFS) Prefetch(ctx context.Context, paths []string, limit int) error {
+	_, err := v.PrefetchListings(ctx, paths, limit)
+	return err
+}
+
+// PrefetchListings returns the nodes installed by each successful read, in
+// input order. A skipped or failed read has a nil slice, distinct from an
+// empty directory. Nodes remain live, as with ReadDirAll.
+func (v *VFS) PrefetchListings(ctx context.Context, paths []string, limit int) ([]Nodes, error) {
+	rows := make([]Nodes, len(paths))
 	batch, cancel := context.WithCancel(v.ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 	var group errgroup.Group
 	group.SetLimit(3)
-	for _, path := range paths {
+	for i, path := range paths {
 		group.Go(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -86,8 +95,18 @@ func (v *VFS) Prefetch(ctx context.Context, paths []string, limit int) error {
 			if err := batch.Err(); err != nil {
 				return err
 			}
-			return d._cacheListing(entries)
+			if err := d._cacheListing(entries); err != nil {
+				return err
+			}
+			// Include pending writes, but never export a partial directory.
+			if len(d.items) <= limit {
+				rows[i] = make(Nodes, 0, len(d.items))
+				for _, item := range d.items {
+					rows[i] = append(rows[i], item)
+				}
+			}
+			return nil
 		})
 	}
-	return group.Wait()
+	return rows, group.Wait()
 }

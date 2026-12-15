@@ -86,3 +86,32 @@ func TestDirMoveRoot(t *testing.T) {
 		assert.EqualError(t, err, "can't move root directory", "app_folder=%v", appFolder)
 	}
 }
+
+func TestListBounded(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"total":1,"items":[{"name":"a","type":"dir","modified":"2025-01-01T00:00:00Z"}]}`, true},
+		{`{"total":2,"items":[{},{}]}`, false},
+		{`{"total":1,"items":[]}`, false},
+		{`{"items":[]}`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "2", r.URL.Query().Get("limit"))
+			_, _ = w.Write([]byte(`{"type":"dir","_embedded":` + tc.body + `}`))
+		}))
+		f := &Fs{srv: rest.NewClient(server.Client()).SetRoot(server.URL), pacer: fs.NewPacer(t.Context(), pacer.NewDefault())}
+		f.setRoot("")
+		entries, err := f.ListBounded(t.Context(), "parent", 1)
+		server.Close()
+		if tc.ok {
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			require.Equal(t, "parent/a", entries[0].Remote())
+		} else {
+			require.ErrorIs(t, err, fs.ErrorListLimit)
+			require.Nil(t, entries)
+		}
+	}
+}
