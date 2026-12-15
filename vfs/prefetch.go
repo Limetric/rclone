@@ -60,7 +60,12 @@ func (v *VFS) PrefetchListings(ctx context.Context, paths []string, limit int) (
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 	var group errgroup.Group
-	group.SetLimit(3)
+	// Only increase fan-out when the backend coalesces the reads.
+	concurrency := 3
+	if batcher, ok := v.f.(interface{ ListingBatchSize() int }); ok {
+		concurrency = max(concurrency, min(batcher.ListingBatchSize(), 8))
+	}
+	group.SetLimit(concurrency)
 	for i, path := range paths {
 		group.Go(func() error {
 			if err := ctx.Err(); err != nil {

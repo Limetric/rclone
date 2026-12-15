@@ -36,6 +36,7 @@ func testListingFs(t *testing.T, handler http.HandlerFunc) *Fs {
 }
 
 func TestBatchVFSListings(t *testing.T) {
+	children := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
 	var mu sync.Mutex
 	var requests [][]string
 	f := testListingFs(t, func(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +53,7 @@ func TestBatchVFSListings(t *testing.T) {
 			ids = append(ids, id)
 			folder := api.DriveItem{Drivewsid: id, Type: "FOLDER", Status: "OK"}
 			if id == "root" {
-				for _, name := range []string{"a", "b", "c"} {
+				for _, name := range children {
 					folder.Items = append(folder.Items, &api.DriveItem{Drivewsid: name, Name: name, Type: "FOLDER", Etag: "tag", NumberOfItems: new(int64(1))})
 				}
 			} else {
@@ -72,12 +73,12 @@ func TestBatchVFSListings(t *testing.T) {
 	defer v.Shutdown()
 	_, err := v.ReadDir("")
 	require.NoError(t, err)
-	require.NoError(t, v.Prefetch(t.Context(), []string{"a", "b", "c"}, 256))
+	require.NoError(t, v.Prefetch(t.Context(), children, 256))
 	mu.Lock()
 	assert.Len(t, requests, 2)
 	mu.Unlock()
 	var wg sync.WaitGroup
-	for _, dir := range []string{"a", "b", "c"} {
+	for _, dir := range children {
 		wg.Go(func() {
 			rows, err := v.ReadDir(dir)
 			if assert.NoError(t, err) && assert.Len(t, rows, 1) {
@@ -97,7 +98,7 @@ func TestBatchVFSListings(t *testing.T) {
 	defer mu.Unlock()
 	require.Len(t, requests, 3)
 	assert.Equal(t, []string{"root"}, requests[0])
-	assert.ElementsMatch(t, []string{"a", "b", "c"}, requests[1])
+	assert.ElementsMatch(t, children, requests[1])
 	assert.Equal(t, []string{"b"}, requests[2])
 }
 

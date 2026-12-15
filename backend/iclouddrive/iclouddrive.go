@@ -214,6 +214,10 @@ type listingBatch struct {
 	err     error
 }
 
+// ListingBatchSize reports how many simultaneous folder reads can share
+// one request when given the same cancellation scope.
+func (f *Fs) ListingBatchSize() int { return 8 }
+
 func (f *Fs) listFolder(ctx context.Context, id string) (*api.DriveItem, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -223,7 +227,7 @@ func (f *Fs) listFolder(ctx context.Context, id string) (*api.DriveItem, error) 
 	b := q.pending
 	// Keep independent cancellation scopes separate. Each caller decodes
 	// names in place, so never give two callers the same folder object.
-	if b != nil && b.cancel == ctx.Done() && len(b.ids) < 8 && !slices.Contains(b.ids, id) {
+	if b != nil && b.cancel == ctx.Done() && len(b.ids) < f.ListingBatchSize() && !slices.Contains(b.ids, id) {
 		b.ids = append(b.ids, id)
 		q.mu.Unlock()
 		<-b.done
